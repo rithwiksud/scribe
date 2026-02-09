@@ -16,8 +16,16 @@ dependencies = [
     "requests>=2.32.4",
 ]
 
+[project.optional-dependencies]
+rtc = [
+    "jupyterlab>=4.0",
+    "jupyter-collaboration>=3.0",
+    "jupyter-ydoc>=3.0",
+]
+
 [project.scripts]
-scribe = "scribe.cli.cli:main"
+rithwik-scribe = "scribe.cli.cli:main"
 
 [tool.setuptools]
-packages = ["scribe"]
+packages = {find = {where = ["."]}}
+

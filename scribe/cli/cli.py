@@ -25,11 +25,20 @@ def cli(ctx):
 
     \b
     Usage:
-      scribe                  # Launch with default provider (claude)
-      scribe codex            # Launch with codex provider
-      scribe claude           # Launch with claude provider
-      scribe gemini           # Launch with gemini provider
-      scribe <command>        # Run a specific command
+      rithwik-scribe                        # New notebook, default provider (claude)
+      rithwik-scribe my_analysis.ipynb      # Resume an existing notebook
+      rithwik-scribe claude notebook.ipynb  # Resume with explicit provider
+      rithwik-scribe codex                  # New notebook with codex provider
+
+    \b
+    Notebook:
+      Pass a .ipynb file to resume working in an existing notebook.
+      If no notebook is given, a new one is created automatically.
+      The notebook opens in your browser (JupyterLab) for live viewing.
+
+    \b
+    Providers:
+      claude (default), gemini, codex
     """
     # Load environment variables from .env file
     load_dotenv()

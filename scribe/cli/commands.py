@@ -1,22 +1,96 @@
 import json
 import os
+import secrets
 import subprocess
 import sys
-import tempfile
+
 import uuid
+import webbrowser
 import click
 from rich.console import Console
 from scribe.cli.constants import DEFAULT_PROVIDER
 from pathlib import Path
 
+import requests
+
 from scribe.providers._provider_utils import get_provider
-from scribe.providers.claude import CLAUDE_COPILOT_SETTINGS
+from scribe.providers.claude import CLAUDE_COPILOT_SETTINGS, SCRIBE_SYSTEM_PROMPT
 from scribe.providers.gemini import get_copilot_settings as get_gemini_copilot_settings
 from scribe.providers.codex import get_copilot_settings as get_codex_copilot_settings
 from scribe.cli._cli_utils import get_python_path, merge_settings_intelligently
+from scribe.notebook._notebook_server_utils import (
+    start_scribe_server,
+    cleanup_scribe_server,
+    find_safe_port,
+)
 
 
 console = Console()
+
+
+def _extract_notebook_path(args):
+    """Extract a .ipynb path from args, returning (notebook_path, remaining_args)."""
+    if not args:
+        return None, args
+    remaining = []
+    notebook_path = None
+    for arg in args:
+        if notebook_path is None and arg.endswith(".ipynb"):
+            notebook_path = arg
+        else:
+            remaining.append(arg)
+    return notebook_path, remaining
+
+
+def _pre_start_session(notebook_path=None):
+    """Start Jupyter server and create a session before launching the AI provider.
+
+    Returns dict with port, token, session_id, notebook info, and server process.
+    """
+    port = find_safe_port()
+    if port is None:
+        raise Exception("Could not find an available port for Jupyter server")
+
+    token = secrets.token_urlsafe(32)
+    notebook_output_dir = os.environ.get("NOTEBOOK_OUTPUT_DIR")
+
+    click.echo("⏳ Starting Jupyter server...")
+    process = start_scribe_server(port, token, notebook_output_dir)
+
+    server_url = f"http://127.0.0.1:{port}"
+    headers = {"Authorization": f"token {token}"}
+
+    # Create a session
+    request_body = {}
+    if notebook_path:
+        abs_path = str(Path(notebook_path).resolve())
+        request_body["notebook_path"] = abs_path
+        request_body["fork_prev_notebook"] = False
+    else:
+        request_body["experiment_name"] = "Notebook"
+
+    response = requests.post(
+        f"{server_url}/api/scribe/start", json=request_body, headers=headers
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    session_id = data["session_id"]
+    notebook_file = data["notebook_path"]
+    notebook_name = os.path.basename(notebook_file)
+    jupyterlab_url = data.get("jupyterlab_url", "")
+    vscode_url = f"{server_url}/?token={token}"
+
+    return {
+        "process": process,
+        "port": port,
+        "token": token,
+        "session_id": session_id,
+        "notebook_path": notebook_file,
+        "notebook_name": notebook_name,
+        "jupyterlab_url": jupyterlab_url,
+        "vscode_url": vscode_url,
+    }
 
 
 def copilot_impl(args=None, provider_name: str = DEFAULT_PROVIDER, verbose=False):
@@ -32,17 +106,38 @@ def copilot_impl(args=None, provider_name: str = DEFAULT_PROVIDER, verbose=False
     session_id = str(uuid.uuid4())
     os.environ["SCRIBE_SESSION_ID"] = session_id
 
+    # Extract notebook path from args (e.g. scribe claude my_notebook.ipynb)
+    notebook_path, remaining_args = _extract_notebook_path(args or [])
+
     try:
         click.echo(f"\n🚀 Launching {provider_display} with Scribe notebook tools enabled...\n")
         python_path = get_python_path()
 
         if provider_name == "claude":
+            # Pre-start the Jupyter server and create a session before launching Claude
+            session_data = _pre_start_session(notebook_path)
+            server_process = session_data["process"]
+
+            # Print notebook info so the user sees it before Claude launches
+            click.echo(f"📓 Notebook: {session_data['notebook_name']}")
+            click.echo(f"📂 Path: {session_data['notebook_path']}")
+            notebook_url = session_data["jupyterlab_url"] or session_data["vscode_url"]
+            if notebook_url:
+                click.echo(f"🔗 URL: {notebook_url}")
+
+            # Open notebook in browser
+            if notebook_url:
+                try:
+                    webbrowser.open(notebook_url)
+                except Exception:
+                    pass
+
+            click.echo("")
+
             # Create a dedicated subdirectory for scribe config files in the user's
             # home directory. We avoid the system temp directory because Claude Code's
             # file watcher may scan the temp directory and fail on socket files
             # (e.g., vscode-git-*.sock) with EOPNOTSUPP errors on macOS.
-            # See: https://github.com/anthropics/claude-code/issues/14438
-            # See: https://github.com/anthropics/claude-code/issues/15112
             scribe_config_dir = Path.home() / ".scribe" / "sessions"
             scribe_config_dir.mkdir(parents=True, exist_ok=True)
 
@@ -51,9 +146,19 @@ def copilot_impl(args=None, provider_name: str = DEFAULT_PROVIDER, verbose=False
             with open(settings_file, "w") as f:
                 json.dump(CLAUDE_COPILOT_SETTINGS, f)
 
+            # Build MCP config with env vars pointing to the pre-started server/session
+            mcp_config = provider.get_copilot_mcp_config(python_path)
+            mcp_env = mcp_config["mcpServers"]["scribe"]["env"]
+            mcp_env["SCRIBE_PORT"] = str(session_data["port"])
+            mcp_env["SCRIBE_TOKEN"] = session_data["token"]
+            mcp_env["SCRIBE_DEFAULT_SESSION_ID"] = session_data["session_id"]
+            mcp_env["SCRIBE_JUPYTERLAB_URL"] = session_data.get("jupyterlab_url", "")
+            mcp_env["SCRIBE_NOTEBOOK_PATH"] = session_data["notebook_path"]
+            mcp_env["SCRIBE_VSCODE_URL"] = session_data.get("vscode_url", "")
+
             mcp_config_file = scribe_config_dir / f"mcp-config-{session_id}.json"
             with open(mcp_config_file, "w") as f:
-                json.dump(provider.get_copilot_mcp_config(python_path), f)
+                json.dump(mcp_config, f)
 
             cmd = [
                 "claude",
@@ -62,17 +167,20 @@ def copilot_impl(args=None, provider_name: str = DEFAULT_PROVIDER, verbose=False
                 "--settings",
                 str(settings_file),
                 "--append-system-prompt",
-                "",
+                SCRIBE_SYSTEM_PROMPT,
             ]
-            # Add any additional args passed to scribe copilot
-            if args:
-                cmd.extend(args)
+            # Add any remaining args passed to scribe copilot
+            if remaining_args:
+                cmd.extend(remaining_args)
             try:
                 subprocess.run(cmd)
             finally:
                 # Clean up session-specific config files
                 settings_file.unlink(missing_ok=True)
                 mcp_config_file.unlink(missing_ok=True)
+                # Clean up the pre-started Jupyter server
+                if server_process:
+                    cleanup_scribe_server(server_process)
         elif provider_name == "gemini":
             # Get the settings from the provider
             settings_content = get_gemini_copilot_settings(python_path)

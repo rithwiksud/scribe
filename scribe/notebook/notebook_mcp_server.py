@@ -10,6 +10,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import webbrowser
 from typing import Dict, Any, Optional, List, Union
 
 import requests
@@ -38,8 +39,11 @@ _is_external_server: bool = False
 
 SCRIBE_PROVIDER: str = os.environ.get("SCRIBE_PROVIDER")
 
-# Session tracking for cleanup
-_active_sessions: set = set()
+# Session tracking: maps session_id -> {"jupyterlab_url": ..., "notebook_path": ...}
+_session_info: Dict[str, Dict[str, str]] = {}
+
+# Single-session mode: auto-created session for the entire scribe run
+_default_session_id: Optional[str] = None
 
 
 def start_jupyter_server() -> tuple[subprocess.Popen, int, str]:
@@ -63,7 +67,7 @@ def start_jupyter_server() -> tuple[subprocess.Popen, int, str]:
 
 def cleanup_server():
     """Clean up the managed Jupyter server."""
-    global _server_process, _server_token, _active_sessions
+    global _server_process, _server_token, _session_info
 
     if _server_process and not _is_external_server:
         cleanup_scribe_server(_server_process)
@@ -103,6 +107,9 @@ def ensure_server_running() -> str:
 def get_token() -> str:
     """Generate or return cached auth token."""
     global _server_token
+    # Use token from env (set by CLI when it pre-starts the server)
+    if not _server_token and "SCRIBE_TOKEN" in os.environ:
+        _server_token = os.environ["SCRIBE_TOKEN"]
     if not _server_token and not _is_external_server:
         _server_token = secrets.token_urlsafe(32)
     return _server_token or ""
@@ -141,6 +148,54 @@ def get_server_status() -> Dict[str, Any]:
         "is_external": _is_external_server,
         "health": health,
     }
+
+
+async def _ensure_session(session_id: Optional[str] = None) -> str:
+    """Ensure a session exists, auto-creating one if needed.
+
+    If session_id is provided and non-empty, returns it as-is.
+    Otherwise, uses the pre-created session from the CLI (via env vars),
+    or creates a new one as a last resort.
+    """
+    global _default_session_id, _session_info
+
+    if session_id:
+        return session_id
+
+    # Return existing default session if we have one
+    if _default_session_id and _default_session_id in _session_info:
+        return _default_session_id
+
+    # Check if CLI pre-created a session and passed it via env vars
+    precreated_id = os.environ.get("SCRIBE_DEFAULT_SESSION_ID")
+    if precreated_id:
+        _default_session_id = precreated_id
+        # Populate session info from env vars
+        _session_info[precreated_id] = {
+            "jupyterlab_url": os.environ.get("SCRIBE_JUPYTERLAB_URL", ""),
+            "notebook_path": os.environ.get("SCRIBE_NOTEBOOK_PATH", ""),
+            "vscode_url": os.environ.get("SCRIBE_VSCODE_URL", ""),
+        }
+        print(f"[Scribe] Using pre-created session: {_default_session_id}", file=sys.stderr)
+        return _default_session_id
+
+    # Auto-create a session as last resort
+    notebook_path = os.environ.get("SCRIBE_NOTEBOOK_PATH")
+    if notebook_path:
+        result = await _start_session_internal(
+            notebook_path=notebook_path,
+            fork_prev_notebook=False,
+            tool_name="_ensure_session(resume)",
+        )
+    else:
+        result = await _start_session_internal(
+            experiment_name="Notebook",
+            tool_name="_ensure_session(new)",
+        )
+
+    _default_session_id = result["session_id"]
+    print(f"[Scribe] Auto-created session: {_default_session_id}", file=sys.stderr)
+    return _default_session_id
 
 
 async def _start_session_internal(
@@ -192,9 +247,26 @@ async def _start_session_internal(
             ),
         }
 
-        # Track session for cleanup
-        global _active_sessions
-        _active_sessions.add(data["session_id"])
+        # Include JupyterLab URL for real-time collaboration viewing
+        if "jupyterlab_url" in data:
+            result["jupyterlab_url"] = data["jupyterlab_url"]
+
+        # Track session info (including notebook URL for later tool responses)
+        global _session_info
+        _session_info[data["session_id"]] = {
+            "jupyterlab_url": data.get("jupyterlab_url", ""),
+            "notebook_path": data["notebook_path"],
+            "vscode_url": result["vscode_url"],
+        }
+
+        # Auto-open notebook in the default browser
+        notebook_url = data.get("jupyterlab_url") or result.get("vscode_url")
+        if notebook_url:
+            try:
+                webbrowser.open(notebook_url)
+                print(f"[Scribe] Opened notebook in browser: {notebook_url}", file=sys.stderr)
+            except Exception as e:
+                print(f"[Scribe] Could not open browser: {e}", file=sys.stderr)
 
         # Handle restoration results if present (only for notebook-based sessions)
         if notebook_path:
@@ -361,7 +433,7 @@ async def start_session_continue_notebook(
 
 @mcp.tool
 async def execute_code(
-    session_id: str, code: str
+    code: str, session_id: Optional[str] = None
 ) -> List[Union[Dict[str, Any], Image]]:
     """
     Execute Python code in the specified kernel session.
@@ -370,8 +442,8 @@ async def execute_code(
     fastmcp.Image objects that can be directly viewed.
 
     Args:
-        session_id: The session ID returned by start_session
         code: Python code to execute
+        session_id: The session ID (optional - uses the current session by default)
 
     Returns:
         Dictionary containing:
@@ -379,8 +451,8 @@ async def execute_code(
         - execution_count: The cell execution number
         - outputs: List of output objects with type and content/data
     """
-    # start_time = time.time()
     try:
+        session_id = await _ensure_session(session_id)
         server_url = ensure_server_running()
         token = get_token()
         headers = {"Authorization": f"token {token}"} if token else {}
@@ -402,13 +474,18 @@ async def execute_code(
 
 
         # Create result list with execution metadata first, then images
-        result = [
-            {
-                "session_id": session_id,
-                "execution_count": data["execution_count"],
-                "outputs": outputs,
-            }
-        ]
+        result_dict = {
+            "session_id": session_id,
+            "execution_count": data["execution_count"],
+            "outputs": outputs,
+        }
+
+        # Include notebook URL so the user always has a link
+        info = _session_info.get(session_id, {})
+        if info.get("jupyterlab_url"):
+            result_dict["notebook_url"] = info["jupyterlab_url"]
+
+        result = [result_dict]
         result.extend(images)
         return result
 
@@ -417,18 +494,19 @@ async def execute_code(
 
 
 @mcp.tool
-async def add_markdown(session_id: str, content: str) -> Dict[str, int]:
+async def add_markdown(content: str, session_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Add a markdown cell to the notebook for documentation.
 
     Args:
-        session_id: The session ID
         content: Markdown content to add
+        session_id: The session ID (optional - uses the current session by default)
 
     Returns:
         Dictionary with the cell number
     """
     try:
+        session_id = await _ensure_session(session_id)
         server_url = ensure_server_running()
         token = get_token()
         headers = {"Authorization": f"token {token}"} if token else {}
@@ -442,7 +520,13 @@ async def add_markdown(session_id: str, content: str) -> Dict[str, int]:
         data = response.json()
 
 
-        return {"cell_number": data["cell_number"]}
+        result = {"cell_number": data["cell_number"]}
+
+        info = _session_info.get(session_id, {})
+        if info.get("jupyterlab_url"):
+            result["notebook_url"] = info["jupyterlab_url"]
+
+        return result
 
     except requests.exceptions.RequestException as e:
         raise Exception(f"Failed to add markdown: {str(e)}")
@@ -450,7 +534,7 @@ async def add_markdown(session_id: str, content: str) -> Dict[str, int]:
 
 @mcp.tool
 async def edit_cell(
-    session_id: str, code: str, cell_index: int = -1
+    code: str, cell_index: int = -1, session_id: Optional[str] = None
 ) -> List[Union[Dict[str, Any], Image]]:
     """
     Edit an existing code cell in the notebook and execute the new code.
@@ -458,11 +542,11 @@ async def edit_cell(
     This is especially useful for fixing errors or modifying the most recent cell.
 
     Args:
-        session_id: The session ID
         code: New Python code to replace the cell content
         cell_index: Index of the code cell to edit (default -1 for last cell)
                    Use -1 for the most recent cell, -2 for second to last, etc.
                    Or use 0, 1, 2... for specific cells from the beginning
+        session_id: The session ID (optional - uses the current session by default)
 
     Returns:
         Dictionary containing:
@@ -472,8 +556,8 @@ async def edit_cell(
         - execution_count: The cell execution number
         - outputs: List of output objects with type and content/data
     """
-    # start_time = time.time()
     try:
+        session_id = await _ensure_session(session_id)
         server_url = ensure_server_running()
         token = get_token()
         headers = {"Authorization": f"token {token}"} if token else {}
@@ -495,15 +579,19 @@ async def edit_cell(
 
 
         # Create result list with execution metadata first, then images
-        result = [
-            {
-                "session_id": session_id,
-                "cell_index": data["cell_index"],
-                "actual_notebook_index": data["actual_notebook_index"],
-                "execution_count": data["execution_count"],
-                "outputs": outputs,
-            }
-        ]
+        result_dict = {
+            "session_id": session_id,
+            "cell_index": data["cell_index"],
+            "actual_notebook_index": data["actual_notebook_index"],
+            "execution_count": data["execution_count"],
+            "outputs": outputs,
+        }
+
+        info = _session_info.get(session_id, {})
+        if info.get("jupyterlab_url"):
+            result_dict["notebook_url"] = info["jupyterlab_url"]
+
+        result = [result_dict]
         result.extend(images)
         return result
 
@@ -512,16 +600,18 @@ async def edit_cell(
 
 
 @mcp.tool
-async def shutdown_session(session_id: str) -> str:
+async def shutdown_session(session_id: Optional[str] = None) -> str:
     """
     Shutdown a kernel session gracefully.
 
     Note: using this tool terminates kernel state; it should typically only be used if the user
     has instructured you to do so.
 
-    Args:  session_id: The session ID to shutdown
+    Args:
+        session_id: The session ID to shutdown (optional - uses the current session by default)
     """
     try:
+        session_id = await _ensure_session(session_id)
         server_url = ensure_server_running()
         token = get_token()
         headers = {"Authorization": f"token {token}"} if token else {}
@@ -533,12 +623,43 @@ async def shutdown_session(session_id: str) -> str:
         )
         response.raise_for_status()
 
-        # Clean up session images if image saving is enabled
-        global _active_sessions
+        # Clean up session tracking
+        global _session_info
+        _session_info.pop(session_id, None)
         return f"Session {session_id} shut down successfully"
 
     except requests.exceptions.RequestException as e:
         raise Exception(f"Failed to shutdown session: {str(e)}")
+
+
+@mcp.tool
+async def notebook_info() -> Dict[str, Any]:
+    """
+    Get info about the current notebook: its name, file path, and a URL to open it in the browser.
+
+    This will auto-create a notebook session if one doesn't exist yet.
+    Use this when the user asks about the notebook, wants the link, or types /notebook.
+    """
+    global _default_session_id, _session_info
+
+    # Auto-create session if needed
+    session_id = await _ensure_session()
+    info = _session_info.get(session_id, {})
+    notebook_path = info.get("notebook_path", "")
+    notebook_name = os.path.basename(notebook_path) if notebook_path else "Unknown"
+
+    result = {
+        "notebook_name": notebook_name,
+        "notebook_path": notebook_path,
+        "session_id": session_id,
+    }
+
+    if info.get("jupyterlab_url"):
+        result["notebook_url"] = info["jupyterlab_url"]
+    elif info.get("vscode_url"):
+        result["notebook_url"] = info["vscode_url"]
+
+    return result
 
 
 @mcp.resource(

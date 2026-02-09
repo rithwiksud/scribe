@@ -13,10 +13,16 @@ import nbformat
 from jupyter_server.serverapp import ServerApp
 from traitlets import Unicode, Int
 from scribe.notebook._notebook_server_utils import clean_notebook_for_save
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import notebook_sever_handlers as _handlers
 
+# Check RTC availability
+try:
+    from scribe.notebook._rtc_adapter import RTCAdapter, RTC_AVAILABLE
+except ImportError:
+    RTC_AVAILABLE = False
+    RTCAdapter = None
 
 
 # Request/Response models as simple dicts for Tornado handlers
@@ -31,6 +37,11 @@ class ScribeNotebookSession:
     display_name: str
     execution_count: int = 0
     last_activity: Optional[datetime] = None
+    notebook_relative_path: Optional[str] = None
+    rtc_adapter: Optional[object] = field(default=None, repr=False)
+
+
+_RUNNING_COMMENT = "# ⏳ RUNNING THIS CELL NOW...\n"
 
 
 class ScribeServerApp(ServerApp):
@@ -70,6 +81,17 @@ class ScribeServerApp(ServerApp):
 
     def initialize(self, argv=None):
         """Initialize the server after parsing configuration."""
+        # Enable RTC extensions before parent init so they get loaded
+        if RTC_AVAILABLE:
+            self.jpserver_extensions["jupyter_server_ydoc"] = True
+            # jupyterlab extension serves the JupyterLab frontend
+            try:
+                import jupyterlab  # noqa: F401
+                self.jpserver_extensions["jupyterlab"] = True
+                print("[RTC] Enabled jupyter_server_ydoc and jupyterlab extensions")
+            except ImportError:
+                print("[RTC] Enabled jupyter_server_ydoc (jupyterlab not available)")
+
         # Call parent initialization first to parse config
         super().initialize(argv)
 
@@ -264,6 +286,12 @@ class ScribeServerApp(ServerApp):
         )
         jupyter_session_id = session["id"]
 
+        # Compute notebook path relative to root_dir for RTC and JupyterLab URLs
+        try:
+            notebook_relative_path = str(nb_path.relative_to(Path(self.root_dir).resolve()))
+        except ValueError:
+            notebook_relative_path = str(relative_path)
+
         # Store session data in single container
         scribe_session = ScribeNotebookSession(
             session_id=session_id,  # internal scribe session ID
@@ -272,8 +300,16 @@ class ScribeServerApp(ServerApp):
             notebook_path=nb_path,
             display_name=kernel_display_name,
             last_activity=datetime.now(),
+            notebook_relative_path=notebook_relative_path,
         )
         self.sessions[session_id] = scribe_session
+
+        # Initialize RTC adapter for real-time collaboration
+        if RTC_AVAILABLE and RTCAdapter is not None:
+            adapter = RTCAdapter(self, notebook_relative_path)
+            if await adapter.initialize():
+                scribe_session.rtc_adapter = adapter
+                print(f"[RTC] Adapter initialized for session {session_id}")
 
         """STEP 3: If we have an existing notebook, execute all code cells to restore state """
         restoration_results = []
@@ -378,6 +414,7 @@ class ScribeServerApp(ServerApp):
             "session_id": session_id,
             "kernel_id": kernel_id,
             "notebook_path": str(nb_path),
+            "notebook_relative_path": notebook_relative_path,
             "kernel_display_name": kernel_display_name,
         }
 
@@ -405,15 +442,19 @@ class ScribeServerApp(ServerApp):
         if not session:
             raise ValueError(f"Session {session_id} not found")
 
-        # Read notebook
+        # Try RTC first
+        if session.rtc_adapter:
+            idx = await session.rtc_adapter.append_markdown_cell(content)
+            if idx is not None:
+                return idx + 1  # Return 1-based cell number
+
+        # Fall back to file I/O
         with open(session.notebook_path, "r") as f:
             nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
 
-        # Add markdown cell
         cell = nbformat.v4.new_markdown_cell(source=content)
         nb.cells.append(cell)
 
-        # Write back
         with open(session.notebook_path, "w") as f:
             nbformat.write(clean_notebook_for_save(nb), f)
 
@@ -429,27 +470,37 @@ class ScribeServerApp(ServerApp):
         if not session:
             raise ValueError(f"Session {session_id} not found")
 
-        # Read notebook
-        with open(session.notebook_path, "r") as f:
-            nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
-
         # Get next execution count
         session.execution_count += 1
         execution_count = session.execution_count
 
-        # Create new cell with pending status
+        # Prepend running indicator to the displayed source
+        display_source = _RUNNING_COMMENT + code
+
+        # Try RTC first
+        if session.rtc_adapter:
+            idx = await session.rtc_adapter.append_code_cell(
+                source=display_source,
+                execution_count=execution_count,
+                metadata={"execution_status": "pending"},
+            )
+            if idx is not None:
+                return idx
+
+        # Fall back to file I/O
+        with open(session.notebook_path, "r") as f:
+            nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
+
         cell = nbformat.v4.new_code_cell(
-            source=code,
+            source=display_source,
             outputs=[],
             execution_count=execution_count,
             metadata={"execution_status": "pending"},
         )
 
-        # Append cell
         nb.cells.append(cell)
         cell_index = len(nb.cells) - 1
 
-        # Write back immediately
         with open(session.notebook_path, "w") as f:
             nbformat.write(clean_notebook_for_save(nb), f)
 
@@ -463,7 +514,16 @@ class ScribeServerApp(ServerApp):
         if not session:
             return
 
-        # Read notebook
+        # Try RTC first
+        if session.rtc_adapter:
+            ok = await session.rtc_adapter.append_cell_output(cell_index, output)
+            if ok:
+                await session.rtc_adapter.update_cell_metadata(
+                    cell_index, "execution_status", status
+                )
+                return
+
+        # Fall back to file I/O
         with open(session.notebook_path, "r") as f:
             nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
 
@@ -500,13 +560,9 @@ class ScribeServerApp(ServerApp):
         else:
             return
 
-        # Append output
         cell.outputs.append(cell_output)
-
-        # Update status
         cell.metadata["execution_status"] = status
 
-        # Write back
         with open(session.notebook_path, "w") as f:
             nbformat.write(clean_notebook_for_save(nb), f)
 
@@ -619,8 +675,9 @@ class ScribeServerApp(ServerApp):
                         session_id, cell_index, output, status="running"
                     )
 
-            # Mark as complete
+            # Mark as complete and remove running indicator
             if cell_index is not None:
+                await self._finalize_cell_source(session_id, cell_index, code)
                 await self._update_cell_status(session_id, cell_index, "complete")
 
         except Exception as e:
@@ -633,6 +690,7 @@ class ScribeServerApp(ServerApp):
             }
             outputs.append(error_output)
             if cell_index is not None:
+                await self._finalize_cell_source(session_id, cell_index, code)
                 await self._update_cell_output(
                     session_id, cell_index, error_output, status="error"
                 )
@@ -649,14 +707,48 @@ class ScribeServerApp(ServerApp):
         if not session:
             return
 
-        # Read notebook
+        # Try RTC first
+        if session.rtc_adapter:
+            ok = await session.rtc_adapter.update_cell_metadata(
+                cell_index, "execution_status", status
+            )
+            if ok:
+                return
+
+        # Fall back to file I/O
         with open(session.notebook_path, "r") as f:
             nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
 
         if cell_index < len(nb.cells):
             nb.cells[cell_index].metadata["execution_status"] = status
 
-            # Write back
+            with open(session.notebook_path, "w") as f:
+                nbformat.write(clean_notebook_for_save(nb), f)
+
+    async def _finalize_cell_source(self, session_id: str, cell_index: int, code: str):
+        """Remove the running indicator and set the cell source to the actual code.
+
+        Preserves existing outputs — only the source text is changed.
+        """
+        session = self.sessions.get(session_id)
+        if not session:
+            return
+
+        # Try RTC first (preserve outputs)
+        if session.rtc_adapter:
+            ok = await session.rtc_adapter.update_cell_source(
+                cell_index, code, clear_outputs=False
+            )
+            if ok:
+                return
+
+        # Fall back to file I/O (only update source, keep outputs)
+        with open(session.notebook_path, "r") as f:
+            nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
+
+        if cell_index < len(nb.cells):
+            nb.cells[cell_index].source = code
+
             with open(session.notebook_path, "w") as f:
                 nbformat.write(clean_notebook_for_save(nb), f)
 
@@ -672,59 +764,84 @@ class ScribeServerApp(ServerApp):
         if not session:
             raise ValueError(f"Session {session_id} not found")
 
-        # Read notebook
-        with open(session.notebook_path, "r") as f:
-            nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
-
-        # Find code cells only
-        code_cells = [
-            (i, cell) for i, cell in enumerate(nb.cells) if cell.cell_type == "code"
-        ]
-
-        if not code_cells:
-            raise ValueError("No code cells found in notebook")
-
-        # Handle negative indexing for convenience
-        if cell_index < 0:
-            cell_index = len(code_cells) + cell_index
-
-        if cell_index < 0 or cell_index >= len(code_cells):
-            raise ValueError(
-                f"Cell index {cell_index} out of range. Notebook has {len(code_cells)} code cells."
-            )
-
-        # Get the actual notebook index and cell
-        actual_index, cell = code_cells[cell_index]
-
-        # Update the cell source and clear outputs
-        cell.source = new_code
-        cell.outputs = []
-
         # Get next execution count
         session.execution_count += 1
         execution_count = session.execution_count
-        cell.execution_count = execution_count
-        cell.metadata["execution_status"] = "pending"
 
-        # Save the updated cell immediately
-        with open(session.notebook_path, "w") as f:
-            nbformat.write(clean_notebook_for_save(nb), f)
+        # Try RTC first for finding code cells and updating source
+        rtc_handled = False
+        actual_index = None
 
-        # Execute and stream outputs
+        if session.rtc_adapter:
+            code_cells = await session.rtc_adapter.get_code_cell_indices()
+            if code_cells is not None:
+                if not code_cells:
+                    raise ValueError("No code cells found in notebook")
+
+                # Handle negative indexing
+                idx = cell_index
+                if idx < 0:
+                    idx = len(code_cells) + idx
+                if idx < 0 or idx >= len(code_cells):
+                    raise ValueError(
+                        f"Cell index {cell_index} out of range. Notebook has {len(code_cells)} code cells."
+                    )
+
+                actual_index = code_cells[idx][0]
+
+                # Update the cell source via RTC (with running indicator)
+                ok = await session.rtc_adapter.update_cell_source(actual_index, _RUNNING_COMMENT + new_code)
+                if ok:
+                    await session.rtc_adapter.set_cell_execution_info(
+                        actual_index,
+                        execution_count=execution_count,
+                        status="pending",
+                    )
+                    rtc_handled = True
+
+        # Fall back to file I/O if RTC didn't handle it
+        if not rtc_handled:
+            with open(session.notebook_path, "r") as f:
+                nb = nbformat.read(f, as_version=nbformat.NO_CONVERT)
+
+            code_cells = [
+                (i, cell) for i, cell in enumerate(nb.cells) if cell.cell_type == "code"
+            ]
+
+            if not code_cells:
+                raise ValueError("No code cells found in notebook")
+
+            idx = cell_index
+            if idx < 0:
+                idx = len(code_cells) + idx
+            if idx < 0 or idx >= len(code_cells):
+                raise ValueError(
+                    f"Cell index {cell_index} out of range. Notebook has {len(code_cells)} code cells."
+                )
+
+            actual_index, cell = code_cells[idx]
+            cell.source = _RUNNING_COMMENT + new_code
+            cell.outputs = []
+            cell.execution_count = execution_count
+            cell.metadata["execution_status"] = "pending"
+
+            with open(session.notebook_path, "w") as f:
+                nbformat.write(clean_notebook_for_save(nb), f)
+
+        # Execute and stream outputs (uses _update_cell_output which handles RTC/file I/O)
         outputs = []
         try:
             async for output in self._execute_and_stream(session_id, new_code):
                 outputs.append(output)
-                # Update notebook with each output as it arrives
                 await self._update_cell_output(
                     session_id, actual_index, output, status="running"
                 )
 
-            # Mark as complete
+            # Remove running indicator and mark complete
+            await self._finalize_cell_source(session_id, actual_index, new_code)
             await self._update_cell_status(session_id, actual_index, "complete")
 
         except Exception as e:
-            # If error occurs, mark cell as error
             error_output = {
                 "output_type": "error",
                 "ename": type(e).__name__,
@@ -732,6 +849,7 @@ class ScribeServerApp(ServerApp):
                 "traceback": [f"Error during execution: {str(e)}"],
             }
             outputs.append(error_output)
+            await self._finalize_cell_source(session_id, actual_index, new_code)
             await self._update_cell_output(
                 session_id, actual_index, error_output, status="error"
             )

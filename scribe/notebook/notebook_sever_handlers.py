@@ -53,6 +53,15 @@ class StartSessionHandler(ScribeAPIHandler):
             result["vscode_url"] = (
                 f"http://localhost:{self.scribe_app.port}/?token={self.scribe_app.token}"
             )
+
+            # Add JupyterLab URL (for RTC real-time viewing)
+            notebook_rel = result.get("notebook_relative_path", "")
+            if notebook_rel:
+                result["jupyterlab_url"] = (
+                    f"http://localhost:{self.scribe_app.port}/lab/tree/{notebook_rel}"
+                    f"?token={self.scribe_app.token}"
+                )
+
             result["kernel_name"] = result.pop("kernel_display_name", "")
             result["status"] = "started"
 

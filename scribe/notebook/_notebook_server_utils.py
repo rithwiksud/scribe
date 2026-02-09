@@ -1,4 +1,5 @@
 import base64
+import os
 import re
 import subprocess
 import sys
@@ -93,6 +94,7 @@ def start_scribe_server(
         f"--ServerApp.token={token}",  # Use provided token for auth
         "--ServerApp.password=",  # No password (empty value)
         "--ServerApp.disable_check_xsrf=True",  # Disable CSRF for API calls
+        f"--ServerApp.root_dir={os.getcwd()}",  # Set root_dir for Contents Manager consistency
     ]
 
     # Add notebook output directory if specified
